@@ -276,7 +276,7 @@ impl AgentRunner {
                 if input.cancel.is_cancelled() && !completer.tool_stuck() {
                     return Err(TurnError::Cancelled);
                 }
-                (reply.clone(), None, Vec::new())
+                (reply.clone(), None, completer.take_partial_transcript())
             }
             Err(err) => return Err(error_from_completer(err)),
         };

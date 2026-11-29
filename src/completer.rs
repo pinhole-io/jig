@@ -160,6 +160,8 @@ pub struct SuperGlueCompleter {
     mode: ApiMode,
     watch: Arc<ToolWatch>,
     watch_installed: AtomicBool,
+    /// Messages from a tool loop that stopped early. The runner keeps them.
+    partial: Mutex<Vec<superglue::openai::ChatMessage>>,
 }
 
 impl SuperGlueCompleter {
@@ -184,7 +186,20 @@ impl SuperGlueCompleter {
             mode: ApiMode::ChatCompletions,
             watch: Arc::new(ToolWatch::new()),
             watch_installed: AtomicBool::new(false),
+            partial: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Take the transcript from a tool loop that stopped early.
+    pub fn take_partial_transcript(&self) -> Vec<superglue::openai::ChatMessage> {
+        std::mem::take(&mut *lock(&self.partial))
+    }
+
+    fn keep_partial_chat(&self, err: &superglue::chat::ChatError) {
+        let Some(messages) = err.partial_messages() else {
+            return;
+        };
+        *lock(&self.partial) = caller_transcript(messages.to_vec());
     }
 
     /// Use caller-owned hook and guardrail registries.
@@ -275,6 +290,7 @@ impl Completer for SuperGlueCompleter {
                     "round-boundary steering requires ChatCompletions mode".to_string(),
                 ));
             }
+            lock(&self.partial).clear();
             if request.watch_tools && !self.watch_installed.swap(true, Ordering::AcqRel) {
                 self.install_tool_watch().await;
             }
@@ -357,7 +373,10 @@ impl Completer for SuperGlueCompleter {
                     )
                     .await
                     .map(|item| (item.content, item.usage, item.messages))
-                    .map_err(|err| map_chat_error(&err))
+                    .map_err(|err| {
+                        self.keep_partial_chat(&err);
+                        map_chat_error(&err)
+                    })
                 }
                 ApiMode::ChatCompletions => superglue::chat::stream_complete(
                     &self.http,
@@ -382,7 +401,12 @@ impl Completer for SuperGlueCompleter {
                 )
                 .await
                 .map(|item| (item.content, item.usage, item.messages))
-                .map_err(|err| map_response_error(&err)),
+                .map_err(|err| {
+                    if let superglue::responses::ResponseError::Chat(source) = &err {
+                        self.keep_partial_chat(source);
+                    }
+                    map_response_error(&err)
+                }),
             };
             match outcome {
                 Ok((text, reported, messages)) => {
@@ -666,6 +690,30 @@ mod tests {
     use crate::prompt::PromptBlocks;
     use crate::stream::PieceLane;
     use crate::turn::{Completer, CompletionRequest, TurnImage, TurnMessage, TurnRole};
+
+    #[test]
+    fn a_stopped_tool_loop_keeps_its_transcript() {
+        let http = superglue::http::HttpClient::new(superglue::http::ClientConfig::default())
+            .expect("http client");
+        let completer = SuperGlueCompleter::from_client(http);
+        let err = superglue::chat::ChatError::PartialTurn {
+            cause: Box::new(superglue::chat::ChatError::Cancelled),
+            messages: vec![superglue::openai::ChatMessage::text(
+                "tool",
+                r#"{"text":"Octopuses have three hearts."}"#,
+            )],
+        };
+        completer.keep_partial_chat(&err);
+        let kept = completer.take_partial_transcript();
+        assert_eq!(kept.len(), 1);
+        let text = kept[0]
+            .content
+            .as_ref()
+            .and_then(|content| content.as_text())
+            .unwrap_or("");
+        assert!(text.contains("three hearts"), "{text}");
+        assert!(completer.take_partial_transcript().is_empty());
+    }
 
     fn spawn_capture_server(sse_body: &'static str) -> (String, mpsc::Receiver<serde_json::Value>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
