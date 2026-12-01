@@ -7,8 +7,7 @@ license = "MIT"
 repository = "https://github.com/pinhole-io/jig"
 readme = "README.md"
 publish = false
-# Keep the MSRV at 1.88 so callers on that floor can build this crate.
-rust-version = "1.88"
+rust-version = "1.100"
 
 [dependencies]
 async-trait = "0.1"
@@ -24,3 +23,5 @@ tracing = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[lints]
