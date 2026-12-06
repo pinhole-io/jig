@@ -9,6 +9,7 @@ pub mod agent;
 pub mod clock;
 pub mod completer;
 pub mod control;
+pub mod engineering;
 pub mod limits;
 pub mod prompt;
 pub mod runner;
@@ -22,6 +23,7 @@ pub use agent::{
 pub use clock::{CLOCK_PREFIX, clock_line, refresh_clock};
 pub use completer::{ApiMode, SuperGlueCompleter, chat_message};
 pub use control::{Budget, CHAT_ID, FailureTracker, TaskType, VerifierRegistry, WorkflowRegistry};
+pub use engineering::engineering_graph;
 pub use limits::{ContextWindows, ModelBudget, guess_context, model_budget};
 pub use prompt::{
     MAX_PROMPT_BYTES, PROMPT_TOO_LARGE, PromptBlocks, PromptBuilder, PromptContext, PromptSlot,
