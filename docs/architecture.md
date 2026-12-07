@@ -5,28 +5,22 @@ Jig runs one agent turn. The caller owns the process, the tools, and the credent
 ## Data flow
 
 ```text
-AgentSpec + drivers
+TurnInput + saved loop
         |
         v
-  PromptBuilder
+  engineering graph
         |
         v
-  chooser, when drivers > 1
+  host step: explore, spec, plan, execute, or verify
         |
         v
-  tool policy + workflow tools
+  SuperGlueCompleter and the caller's tools
         |
         v
-  SuperGlueCompleter
+  StreamPiece  -->  caller, during execute
         |
         v
-  StreamPiece  -->  caller
-        |
-        v
-  Verifier
-        |
-        v
-  TurnOutcome
+  TurnOutcome reply and loop_state
 ```
 
 ## Who owns what
@@ -45,14 +39,12 @@ Jig has no server, sandbox, or built-in tool set.
 
 ## One turn
 
-1. Keep the drivers named by `AgentSpec::drivers`.
-2. Build the prompt from the spec, the user text, and the volatile blocks.
-3. Use the only driver when the list has one id.
-4. Ask the chooser when the list has more than one id. A low-confidence pick falls back to chat.
-5. Narrow the tool registry with the policy, the workflow tool list, and the driver allowlist.
-6. Stream `StreamPiece::Text`, `StreamPiece::Reasoning`, and `StreamPiece::Tool`.
-7. Run the verifier named by the selected workflow.
-8. Return `TurnOutcome` with the reply, the lane, and the next transcript.
+1. Read `loop_state`. `None`, or a loop whose stage is `accept`, starts a new request.
+2. Run the engineering graph until it holds for the user or accepts.
+3. For `explore`, `draft_spec`, `draft_plan`, `execute`, and `verify`, call the completer and the tools on `TurnInput`.
+4. One driver uses that driver's tool list. Several drivers use the spec tool policy.
+5. Stream `StreamPiece` only while execute runs.
+6. Return `TurnOutcome`. `reply` is the user text. `loop_state` is the saved loop. `loop.brief` stays out of `reply` and out of the transcript.
 
 A cancelled turn returns `TurnError::Cancelled`. A prompt that exceeds 256 KiB returns `TurnError::Prompt`.
 

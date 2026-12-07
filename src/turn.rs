@@ -21,6 +21,7 @@ pub enum CompleterError {
     Plugin(String),
 }
 
+#[derive(Clone, Copy, Debug)]
 pub struct TokenCounts {
     pub prompt_tokens: u32,
     pub cached_tokens: u32,

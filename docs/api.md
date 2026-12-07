@@ -94,9 +94,9 @@ Chat Completions is the default path. Responses keeps tool calls when a model ru
 AgentRunner::run(&completer, input, |piece| { /* StreamPiece */ }).await?;
 ```
 
-`TurnInput` borrows the spec, the drivers, the registries, the tools, the history, and the user text. `volatile` holds turn text such as a brief. `server_rounds` and `swarm_steps` feed `AgentSpec::rounds`.
+`TurnInput` borrows the spec, the drivers, the registries, the tools, the history, and the user text. `volatile` holds turn text such as a brief. `server_rounds` and `swarm_steps` feed `AgentSpec::rounds`. `loop_state` is the saved engineering loop. `None` starts a new request.
 
-`TurnOutcome` holds `reply`, `reasoning`, `usage`, `lane`, `workflow_id`, `history`, and `transcript`.
+`TurnOutcome` holds `reply`, `reasoning`, `usage`, `lane`, `workflow_id`, `history`, `transcript`, and `loop_state`. Save `loop_state` for the next turn. Do not put it in the user transcript. The user-facing text is `reply`.
 
 `TurnError` is `Cancelled`, `Prompt`, or `Failed`.
 

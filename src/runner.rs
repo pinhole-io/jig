@@ -9,9 +9,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::AgentSpec;
 use crate::completer::SuperGlueCompleter;
+use serde_json::Value;
+
 use crate::control::{
-    Budget, ChooserPick, LaneSpec, TaskType, VerifierRegistry, WorkflowRegistry, WorkflowSpec,
-    intersect_tools, triage, with_workflow_prompt,
+    Budget, RunState, TaskType, VerifierRegistry, WorkflowRegistry, WorkflowSpec, intersect_tools,
+    with_workflow_prompt,
 };
 use crate::prompt::{PromptBlocks, PromptBuilder, PromptContext, PromptSlot, PromptSlots};
 use crate::stream::{PieceLane, StreamPiece};
@@ -112,6 +114,10 @@ pub struct TurnInput<'a> {
     pub thinking: &'a str,
     pub temperature: Option<f32>,
     pub steering: Option<superglue::chat::RoundBoundary>,
+    /// Saved engineering loop. `None` starts a new request.
+    ///
+    /// This value stays with the caller. Do not put it in the user transcript.
+    pub loop_state: Option<Value>,
 }
 
 /// The finished turn.
@@ -123,6 +129,8 @@ pub struct TurnOutcome {
     pub workflow_id: String,
     pub history: Vec<TurnMessage>,
     pub transcript: Vec<superglue::openai::ChatMessage>,
+    /// Engineering loop to save for the next turn. This is not user-visible history.
+    pub loop_state: Value,
 }
 
 /// Why a turn stopped before a reply.
@@ -147,175 +155,210 @@ impl std::error::Error for TurnError {}
 
 pub struct AgentRunner;
 
+pub(crate) struct ExecuteOutput {
+    pub reply: String,
+    pub reasoning: String,
+    pub usage: Option<TokenCounts>,
+    pub history: Vec<TurnMessage>,
+    pub transcript: Vec<superglue::openai::ChatMessage>,
+    pub lane: String,
+    pub workflow_id: String,
+    pub verify_ok: bool,
+    pub verify_evidence: String,
+}
+
 impl AgentRunner {
     pub async fn run(
         completer: &SuperGlueCompleter,
         input: TurnInput<'_>,
         mut on_piece: impl FnMut(StreamPiece) + Send,
     ) -> Result<TurnOutcome, TurnError> {
-        let drivers = selected_drivers(input.spec, input.drivers);
-        if drivers.is_empty() {
-            return Err(TurnError::Failed("no driver".to_string()));
-        }
-        let prompt = build_prompt(input.spec, input.user_text, input.volatile)?;
-        let decision = if drivers.len() == 1 {
-            sole_decision(input.workflows, drivers[0].as_ref())
-        } else {
-            let lanes: Vec<(&str, &str)> = drivers
-                .iter()
-                .map(|driver| (driver.id(), driver.chooser_line()))
-                .collect();
-            let pick = completer
-                .choose(crate::turn::ChooseRequest {
-                    request: input.user_text,
-                    workflows: input.workflows,
-                    lanes: &lanes,
-                    cancel: input.cancel.clone(),
-                })
-                .await
-                .map_err(error_from_completer)?;
-            let allowed: Vec<&str> = drivers.iter().map(|driver| driver.id()).collect();
-            let specs: Vec<LaneSpec> = drivers
-                .iter()
-                .map(|driver| lane_spec(driver.as_ref()))
-                .collect();
-            triage(input.workflows, Some(&pick), &allowed, &specs)
-        };
-        let driver = drivers
-            .iter()
-            .find(|driver| driver.id() == decision.state.lane)
-            .copied()
-            .unwrap_or(drivers[0]);
-        let mut prompt = with_workflow_prompt(&prompt, &decision.workflow);
-        if !driver.prompt().is_empty() {
-            prompt.volatile.push(driver.prompt().to_string());
-        }
-        let tools = narrow_tools(
-            input.tools,
-            input.spec,
-            input.single,
-            input.unattended,
-            &decision.workflow,
-            driver.allowlist(),
-            driver.deny_tools(),
-        )
-        .await;
-        let rounds = driver
-            .max_rounds(decision.workflow.max_rounds)
-            .min(input.spec.rounds(input.server_rounds, input.swarm_steps));
-        let mut messages = input.history.to_vec();
-        messages.push(TurnMessage {
-            role: TurnRole::User,
-            text: input.user_text.to_string(),
-            images: Vec::new(),
-        });
-        let mut transcript = input.transcript.to_vec();
-        if !transcript.is_empty() {
-            transcript.push(superglue::openai::ChatMessage::text(
-                "user",
-                input.user_text.to_string(),
-            ));
-        }
-        let lane = Arc::new(PieceLane::new());
-        let mut reply = String::new();
-        let mut reasoning = String::new();
-        let result = {
-            let run = completer.complete(CompletionRequest {
-                prompt: &prompt,
-                messages: &messages,
-                transcript: &transcript,
-                tools: &tools,
-                model: input.model,
-                thinking: input.thinking,
-                max_tool_rounds: rounds,
-                cancel: input.cancel.clone(),
-                lane: Arc::clone(&lane),
-                steering: input.steering,
-                answer_after_tool_cap: true,
-                temperature: input.temperature,
-                watch_tools: true,
-            });
-            tokio::pin!(run);
-            let mut result = None;
-            loop {
-                let batch = lane.take();
-                if batch.is_empty() {
-                    if result.is_some() {
-                        break;
-                    }
-                    let notified = lane.notified();
-                    tokio::pin!(notified);
-                    tokio::select! {
-                        biased;
-                        finished = &mut run => {
-                            result = Some(finished);
-                        }
-                        _ = &mut notified => {}
-                    }
-                } else {
-                    for piece in batch {
-                        match &piece {
-                            StreamPiece::Text(text) => reply.push_str(text),
-                            StreamPiece::Reasoning(text) => reasoning.push_str(text),
-                            StreamPiece::Tool(_) => {}
-                        }
-                        on_piece(piece);
-                    }
-                }
-            }
-            result
-        };
-        let finished = result.unwrap_or(Err(CompleterError::Failed(
-            "turn produced no result".to_string(),
-        )));
-        let (model_reply, usage, next_transcript) = match finished {
-            Ok(reply) => (reply.text, reply.usage, reply.transcript),
-            Err(CompleterError::Cancelled)
-                if completer.tool_stuck() || input.cancel.is_cancelled() =>
-            {
-                if input.cancel.is_cancelled() && !completer.tool_stuck() {
-                    return Err(TurnError::Cancelled);
-                }
-                (reply.clone(), None, completer.take_partial_transcript())
-            }
-            Err(err) => return Err(error_from_completer(err)),
-        };
-        let reply = if model_reply.is_empty() {
-            reply
-        } else {
-            model_reply
-        };
-        let _verified = input
-            .verifiers
-            .get(&decision.state.verifier_id)
-            .verify(&decision.state, &tools)
-            .await;
-        let transcript = if next_transcript.is_empty() {
-            if transcript.is_empty() {
-                fallback_transcript(&messages, &reply)
-            } else {
-                if !reply.is_empty() {
-                    transcript.push(superglue::openai::ChatMessage::text(
-                        "assistant",
-                        reply.clone(),
-                    ));
-                }
-                transcript
-            }
-        } else {
-            next_transcript
-        };
-        let history = history_from_transcript(&transcript);
-        Ok(TurnOutcome {
-            reply,
-            reasoning,
-            usage,
-            lane: decision.state.lane,
-            workflow_id: decision.state.workflow_id,
-            history,
-            transcript,
-        })
+        crate::engineering::host::drive(completer, &input, &mut on_piece).await
     }
+}
+
+pub(crate) async fn execute_turn(
+    completer: &SuperGlueCompleter,
+    input: &TurnInput<'_>,
+    on_piece: &mut (dyn FnMut(StreamPiece) + Send),
+) -> Result<ExecuteOutput, TurnError> {
+    let drivers = selected_drivers(input.spec, input.drivers);
+    if drivers.is_empty() {
+        return Err(TurnError::Failed("no driver".to_string()));
+    }
+    let workflow = input.workflows.chat();
+    let sole = if drivers.len() == 1 {
+        Some(drivers[0].as_ref())
+    } else {
+        None
+    };
+    let lane_id = match sole {
+        Some(driver) => driver.id().to_string(),
+        None => "engineering".to_string(),
+    };
+    let allowlist: &[&str] = match sole {
+        Some(driver) => driver.allowlist(),
+        None => &[],
+    };
+    let extra_prompt = match sole {
+        Some(driver) => driver.prompt(),
+        None => "",
+    };
+    let deny_tools = match sole {
+        Some(driver) => driver.deny_tools(),
+        None => false,
+    };
+    let driver_rounds = match sole {
+        Some(driver) => driver.max_rounds(workflow.max_rounds),
+        None => workflow.max_rounds,
+    };
+    let prompt = build_prompt(input.spec, input.user_text, input.volatile)?;
+    let mut prompt = with_workflow_prompt(&prompt, workflow);
+    if !extra_prompt.is_empty() {
+        prompt.volatile.push(extra_prompt.to_string());
+    }
+    let tools = narrow_tools(
+        input.tools,
+        input.spec,
+        input.single,
+        input.unattended,
+        workflow,
+        allowlist,
+        deny_tools,
+    )
+    .await;
+    let rounds = driver_rounds.min(input.spec.rounds(input.server_rounds, input.swarm_steps));
+    let mut messages = input.history.to_vec();
+    messages.push(TurnMessage {
+        role: TurnRole::User,
+        text: input.user_text.to_string(),
+        images: Vec::new(),
+    });
+    let mut transcript = input.transcript.to_vec();
+    if !transcript.is_empty() {
+        transcript.push(superglue::openai::ChatMessage::text(
+            "user",
+            input.user_text.to_string(),
+        ));
+    }
+    let lane = Arc::new(PieceLane::new());
+    let mut reply = String::new();
+    let mut reasoning = String::new();
+    let result = {
+        let run = completer.complete(CompletionRequest {
+            prompt: &prompt,
+            messages: &messages,
+            transcript: &transcript,
+            tools: &tools,
+            model: input.model,
+            thinking: input.thinking,
+            max_tool_rounds: rounds,
+            cancel: input.cancel.clone(),
+            lane: Arc::clone(&lane),
+            steering: input.steering.clone(),
+            answer_after_tool_cap: true,
+            temperature: input.temperature,
+            watch_tools: true,
+        });
+        tokio::pin!(run);
+        let mut result = None;
+        loop {
+            let batch = lane.take();
+            if batch.is_empty() {
+                if result.is_some() {
+                    break;
+                }
+                let notified = lane.notified();
+                tokio::pin!(notified);
+                tokio::select! {
+                    biased;
+                    finished = &mut run => {
+                        result = Some(finished);
+                    }
+                    _ = &mut notified => {}
+                }
+            } else {
+                for piece in batch {
+                    match &piece {
+                        StreamPiece::Text(text) => reply.push_str(text),
+                        StreamPiece::Reasoning(text) => reasoning.push_str(text),
+                        StreamPiece::Tool(_) => {}
+                    }
+                    on_piece(piece);
+                }
+            }
+        }
+        result
+    };
+    let finished = result.unwrap_or(Err(CompleterError::Failed(
+        "turn produced no result".to_string(),
+    )));
+    let (model_reply, usage, next_transcript) = match finished {
+        Ok(reply) => (reply.text, reply.usage, reply.transcript),
+        Err(CompleterError::Cancelled) if completer.tool_stuck() || input.cancel.is_cancelled() => {
+            if input.cancel.is_cancelled() && !completer.tool_stuck() {
+                return Err(TurnError::Cancelled);
+            }
+            (reply.clone(), None, completer.take_partial_transcript())
+        }
+        Err(err) => return Err(error_from_completer(err)),
+    };
+    let reply = if model_reply.is_empty() {
+        reply
+    } else {
+        model_reply
+    };
+    let verify_state = RunState {
+        workflow_id: workflow.id.clone(),
+        lane: lane_id.clone(),
+        task_type: workflow.task_type,
+        success_criteria: workflow.criteria.clone(),
+        verifier_id: workflow.verifier_id.clone(),
+        plan: Vec::new(),
+        step_idx: 0,
+        retries: 0,
+        failure_signatures: Vec::new(),
+        budget: Budget::tool_loop(),
+        pending_approval: None,
+        notes: String::new(),
+        verified: false,
+        verify_evidence: String::new(),
+        saved_plan_id: None,
+        saved_task_refs: Vec::new(),
+        saved_plan_error: String::new(),
+    };
+    let verified = input
+        .verifiers
+        .get(&workflow.verifier_id)
+        .verify(&verify_state, &tools)
+        .await;
+    let transcript = if next_transcript.is_empty() {
+        if transcript.is_empty() {
+            fallback_transcript(&messages, &reply)
+        } else {
+            if !reply.is_empty() {
+                transcript.push(superglue::openai::ChatMessage::text(
+                    "assistant",
+                    reply.clone(),
+                ));
+            }
+            transcript
+        }
+    } else {
+        next_transcript
+    };
+    let history = history_from_transcript(&transcript);
+    Ok(ExecuteOutput {
+        reply,
+        reasoning,
+        usage,
+        history,
+        transcript,
+        lane: lane_id,
+        workflow_id: workflow.id.clone(),
+        verify_ok: verified.ok,
+        verify_evidence: verified.evidence,
+    })
 }
 
 fn selected_drivers<'a>(
@@ -329,27 +372,6 @@ fn selected_drivers<'a>(
         .iter()
         .filter_map(|id| drivers.iter().find(|driver| driver.id() == *id))
         .collect()
-}
-
-fn lane_spec(driver: &dyn EngineDriver) -> LaneSpec {
-    LaneSpec {
-        id: driver.id(),
-        budget: driver.budget(),
-        task: driver.task_override(),
-    }
-}
-
-fn sole_decision(
-    registry: &WorkflowRegistry,
-    driver: &dyn EngineDriver,
-) -> crate::control::TriageDecision {
-    let pick = ChooserPick {
-        workflow_id: None,
-        lane: Some(driver.id().to_string()),
-    };
-    let allowed = [driver.id()];
-    let specs = [lane_spec(driver)];
-    triage(registry, Some(&pick), &allowed, &specs)
 }
 
 fn build_prompt(
@@ -585,6 +607,10 @@ mod tests {
         (format!("http://{addr}"), rx)
     }
 
+    const PROPOSAL_JSON: &str = r#"{"proposed":"light","intent":{"goal":true,"constraints":true,"done":true,"out_of_scope":true}}"#;
+    const SPEC_JSON: &str = r#"{"goal":"reply","done":"reply sent"}"#;
+    const PLAN_JSON: &str = r#"{"tasks":[{"id":"work","requirements":["goal"],"verification":"reply","resources":["turn"],"depends_on":[],"parallel":false}]}"#;
+
     fn text_sse(text: &str) -> String {
         let first = json!({
             "id": "chatcmpl_text",
@@ -664,8 +690,13 @@ mod tests {
 
     #[tokio::test]
     async fn runner_invokes_round_boundary_steering_between_tool_rounds() {
-        let (base_url, rx) =
-            spawn_multi_sse_server(vec![tool_call_sse("echo", "{\"x\":1}"), text_sse("done")]);
+        let (base_url, rx) = spawn_multi_sse_server(vec![
+            text_sse(PROPOSAL_JSON),
+            text_sse(SPEC_JSON),
+            text_sse(PLAN_JSON),
+            tool_call_sse("echo", "{\"x\":1}"),
+            text_sse("done"),
+        ]);
         let completer = build_test_completer(base_url);
         let tools = superglue::tools::ToolRegistry::new();
         tools
@@ -718,6 +749,7 @@ mod tests {
                 thinking: "none",
                 temperature: None,
                 steering: Some(steering),
+                loop_state: None,
             },
             |_| {},
         )
@@ -726,11 +758,12 @@ mod tests {
 
         assert_eq!(outcome.reply, "done");
         assert_eq!(boundary_calls.load(Ordering::SeqCst), 1);
-        let _round_one_body = rx.recv().expect("round 1 request");
-        let round_two_body = rx.recv().expect("round 2 request");
-        let round_two_msgs = round_two_body["messages"]
-            .as_array()
-            .expect("round 2 messages");
+        let mut steered = None;
+        for _ in 0..5 {
+            steered = Some(rx.recv().expect("request"));
+        }
+        let steered = steered.expect("steered request");
+        let round_two_msgs = steered["messages"].as_array().expect("steered messages");
         assert!(
             round_two_msgs.iter().any(|msg| {
                 msg["role"] == "user" && msg["content"] == "steered after tool round"
@@ -741,7 +774,12 @@ mod tests {
 
     #[tokio::test]
     async fn tool_free_lane_preserves_prior_tool_and_image_transcript() {
-        let (base_url, _rx) = spawn_multi_sse_server(vec![text_sse("summary reply")]);
+        let (base_url, _rx) = spawn_multi_sse_server(vec![
+            text_sse(PROPOSAL_JSON),
+            text_sse(SPEC_JSON),
+            text_sse(PLAN_JSON),
+            text_sse("summary reply"),
+        ]);
         let completer = build_test_completer(base_url);
         let tools = superglue::tools::ToolRegistry::new();
         let drivers: Vec<Arc<dyn EngineDriver>> = vec![Arc::new(StaticDriver {
@@ -831,6 +869,7 @@ mod tests {
                 thinking: "none",
                 temperature: None,
                 steering: None,
+                loop_state: None,
             },
             |_| {},
         )
@@ -858,6 +897,130 @@ mod tests {
                 .as_ref()
                 .and_then(|c| c.as_text()),
             Some("summary reply")
+        );
+    }
+
+    fn quiet_turn<'a>(
+        drivers: &'a [Arc<dyn EngineDriver>],
+        workflows: &'a WorkflowRegistry,
+        verifiers: &'a VerifierRegistry,
+        tools: &'a superglue::tools::ToolRegistry,
+        loop_state: Option<serde_json::Value>,
+    ) -> TurnInput<'a> {
+        TurnInput {
+            spec: &ANSWER_SPEC,
+            drivers,
+            workflows,
+            verifiers,
+            tools,
+            history: &[],
+            transcript: &[],
+            user_text: "continue",
+            volatile: &[],
+            cancel: CancellationToken::new(),
+            single: true,
+            unattended: false,
+            server_rounds: 1,
+            swarm_steps: 1,
+            model: "gpt-6-luna",
+            thinking: "none",
+            temperature: None,
+            steering: None,
+            loop_state,
+        }
+    }
+
+    #[tokio::test]
+    async fn light_loop_accepts_without_a_model_call() {
+        let completer = build_test_completer("http://127.0.0.1:1".to_string());
+        let drivers = Vec::new();
+        let workflows = WorkflowRegistry::with_chat(1);
+        let verifiers = VerifierRegistry::with_builtins();
+        let tools = superglue::tools::ToolRegistry::new();
+        let outcome = AgentRunner::run(
+            &completer,
+            quiet_turn(
+                &drivers,
+                &workflows,
+                &verifiers,
+                &tools,
+                Some(json!({
+                    "proposed": "light",
+                    "intent": {
+                        "goal": true,
+                        "constraints": true,
+                        "done": true,
+                        "out_of_scope": true
+                    },
+                    "spec": {"goal": "Find a Friday movie", "done": "A listing"},
+                    "plan": {
+                        "generation": 1,
+                        "tasks": [{
+                            "id": "search",
+                            "requirements": ["goal"],
+                            "verification": "listing",
+                            "resources": ["listing"],
+                            "depends_on": [],
+                            "parallel": false
+                        }]
+                    },
+                    "criteria": [{
+                        "id": "c1",
+                        "method": "listing",
+                        "passing": true,
+                        "reference": "listing:title"
+                    }],
+                    "workers": [{"id": "w1", "status": "done"}],
+                    "brief": {
+                        "facts": [{"angle": "modules", "evidence": "secret-brief-token"}],
+                        "options": [],
+                        "risks": [],
+                        "questions": []
+                    }
+                })),
+            ),
+            |_| {},
+        )
+        .await
+        .expect("turn succeeds");
+        assert_eq!(outcome.reply, "Accepted.");
+        assert!(!outcome.reply.contains("secret-brief-token"));
+        assert!(
+            outcome
+                .history
+                .iter()
+                .all(|message| !message.text.contains("secret-brief-token"))
+        );
+        assert_eq!(outcome.loop_state["tier"], "light");
+    }
+
+    #[tokio::test]
+    async fn a_bad_loop_returns_a_reason_code() {
+        let completer = build_test_completer("http://127.0.0.1:1".to_string());
+        let drivers = Vec::new();
+        let workflows = WorkflowRegistry::with_chat(1);
+        let verifiers = VerifierRegistry::with_builtins();
+        let tools = superglue::tools::ToolRegistry::new();
+        let outcome = AgentRunner::run(
+            &completer,
+            quiet_turn(
+                &drivers,
+                &workflows,
+                &verifiers,
+                &tools,
+                Some(json!({"facts": "PAYLOAD-SHOULD-NOT-ECHO"})),
+            ),
+            |_| {},
+        )
+        .await
+        .expect("turn succeeds");
+        assert_eq!(outcome.reply, "invalid: loop_type");
+        assert!(!outcome.reply.contains("PAYLOAD-SHOULD-NOT-ECHO"));
+        assert!(
+            outcome
+                .history
+                .iter()
+                .all(|message| !message.text.contains("PAYLOAD-SHOULD-NOT-ECHO"))
         );
     }
 }

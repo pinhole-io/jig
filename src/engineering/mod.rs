@@ -10,6 +10,7 @@
 mod critic;
 mod emit;
 mod graph;
+pub(crate) mod host;
 mod parse;
 mod policy;
 mod state;
