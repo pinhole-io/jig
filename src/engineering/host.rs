@@ -520,6 +520,9 @@ fn install_spec(saved: &mut Value, raw: Option<&Value>, tier: &str) {
     if let Some(obj) = spec.as_object_mut() {
         obj.insert("generation".to_string(), json!(generation));
     }
+    if !fragment_readable("spec", &spec) {
+        spec = fallback_spec(tier, generation);
+    }
     saved["spec"] = spec;
 }
 
@@ -592,6 +595,12 @@ fn install_plan(saved: &mut Value, raw: Option<&Value>) {
     if let Some(obj) = plan.as_object_mut() {
         obj.insert("generation".to_string(), json!(generation));
     }
+    if !fragment_readable("plan", &plan) {
+        plan = fallback_plan(&requirement);
+        if let Some(obj) = plan.as_object_mut() {
+            obj.insert("generation".to_string(), json!(generation));
+        }
+    }
     saved["plan"] = plan;
 }
 
@@ -639,12 +648,19 @@ fn fallback_plan(requirement: &str) -> Value {
 }
 
 fn install_findings(saved: &mut Value, detail: &Value, raw: Option<&Value>) {
-    if let Some(rows) = raw
-        .and_then(Value::as_array)
-        .filter(|rows| !rows.is_empty())
-    {
-        saved["findings"] = Value::Array(rows.clone());
-        return;
+    if let Some(rows) = raw.and_then(Value::as_array) {
+        let kept: Vec<Value> = rows
+            .iter()
+            .filter(|row| fragment_readable("findings", &Value::Array(vec![(*row).clone()])))
+            .cloned()
+            .collect();
+        let kept = Value::Array(kept);
+        if kept.as_array().is_some_and(|rows| !rows.is_empty())
+            && fragment_readable("findings", &kept)
+        {
+            saved["findings"] = kept;
+            return;
+        }
     }
     let angles = detail
         .get("angles")
@@ -664,7 +680,20 @@ fn install_findings(saved: &mut Value, detail: &Value, raw: Option<&Value>) {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    saved["findings"] = Value::Array(angles);
+    let fallback = Value::Array(angles);
+    if fragment_readable("findings", &fallback) {
+        saved["findings"] = fallback;
+    } else {
+        saved["findings"] = Value::Null;
+    }
+}
+
+/// True when one loop field can be read on its own.
+///
+/// Model JSON is untrusted. A wrong type becomes `invalid: loop_type` on the
+/// next graph step and replaces the user reply.
+fn fragment_readable(key: &str, value: &Value) -> bool {
+    super::state::LoopState::read(&json!({"loop": {key: value}})).is_ok()
 }
 
 fn write_evidence(saved: &mut Value, done: &ExecuteOutput) {
@@ -726,6 +755,104 @@ fn mark_blocked(saved: &mut Value) {
         "block": "technical",
         "attempts": attempts
     }]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engineering::state::LoopState;
+
+    #[test]
+    fn a_light_spec_with_a_bad_requirements_field_stays_readable() {
+        let mut saved = json!({});
+        install_spec(
+            &mut saved,
+            Some(&json!({
+                "goal": "work",
+                "done": "checked",
+                "requirements": "nope"
+            })),
+            "light",
+        );
+        assert!(
+            LoopState::read(&json!({"loop": saved})).is_ok(),
+            "saved loop: {saved}"
+        );
+        assert!(saved["spec"]["requirements"].is_array());
+    }
+
+    #[test]
+    fn string_finding_facts_do_not_make_the_loop_unreadable() {
+        let mut saved = json!({});
+        install_findings(
+            &mut saved,
+            &json!({"angles": ["modules"]}),
+            Some(&json!([{
+                "angle": "modules",
+                "facts": ["a string, not an object"],
+                "options": [],
+                "risks": [],
+                "questions": []
+            }])),
+        );
+        assert!(
+            LoopState::read(&json!({"loop": saved})).is_ok(),
+            "saved loop: {saved}"
+        );
+    }
+
+    #[test]
+    fn a_readable_finding_is_kept() {
+        let mut saved = json!({});
+        install_findings(
+            &mut saved,
+            &json!({"angles": ["modules"]}),
+            Some(&json!([{
+                "angle": "modules",
+                "facts": [{"evidence": "the crate list"}],
+                "options": [],
+                "risks": [],
+                "questions": []
+            }])),
+        );
+        assert_eq!(
+            saved["findings"][0]["facts"][0]["evidence"],
+            "the crate list"
+        );
+    }
+
+    #[test]
+    fn a_plan_with_a_bad_dependency_id_stays_readable() {
+        let mut saved = json!({
+            "spec": {
+                "generation": 1,
+                "goal": "work",
+                "done": "checked",
+                "requirements": [{
+                    "id": "goal",
+                    "business": true,
+                    "criteria": [{"method": "check"}]
+                }]
+            }
+        });
+        install_plan(
+            &mut saved,
+            Some(&json!({
+                "tasks": [{
+                    "id": "work",
+                    "requirements": ["goal"],
+                    "verification": "check",
+                    "resources": ["turn"],
+                    "depends_on": [1],
+                    "parallel": false
+                }]
+            })),
+        );
+        assert!(
+            LoopState::read(&json!({"loop": saved})).is_ok(),
+            "saved loop: {saved}"
+        );
+    }
 }
 
 fn mark_mechanical(saved: &mut Value) {
