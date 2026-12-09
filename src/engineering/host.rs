@@ -42,16 +42,24 @@ pub(crate) async fn drive(
         .as_ref()
         .is_some_and(|value| value.get("stage").and_then(Value::as_str) != Some("accept"));
     let mut primed = None;
+    // Escalate means the previous loop already stopped. A new message starts over.
+    let mut start_fresh = !resumed;
     if resumed {
         let outcome = step(&client, &graph, &saved).await?;
-        if stop_action(outcome.get("action").and_then(Value::as_str).unwrap_or("")) {
+        let action = outcome.get("action").and_then(Value::as_str).unwrap_or("");
+        if action == "escalate" {
+            saved = json!({});
+            start_fresh = true;
+        } else if stop_action(action) {
             return finish(input, &outcome, "", None);
+        } else {
+            if let Some(next) = outcome.get("loop").filter(|value| value.is_object()) {
+                saved = next.clone();
+            }
+            primed = Some(outcome);
         }
-        if let Some(next) = outcome.get("loop").filter(|value| value.is_object()) {
-            saved = next.clone();
-        }
-        primed = Some(outcome);
-    } else if saved.get("tier").is_none() && saved.get("proposed").is_none() {
+    }
+    if start_fresh && saved.get("tier").is_none() && saved.get("proposed").is_none() {
         let empty = empty_tools();
         if let Some(proposal) =
             ask_json(completer, input, &propose_prompt(input), &empty, 0).await?
@@ -111,7 +119,9 @@ pub(crate) async fn drive(
                         executed = Some(done);
                     }
                     Err(TurnError::Cancelled) => return Err(TurnError::Cancelled),
-                    Err(_) => mark_blocked(&mut saved),
+                    // A hidden failure becomes "A worker needs a decision." and the window
+                    // keeps only the thinking stream.
+                    Err(err) => return Err(err),
                 }
             }
             "resolve" => mark_mechanical(&mut saved),
@@ -119,6 +129,11 @@ pub(crate) async fn drive(
         }
     }
     Err(TurnError::Failed("engineering loop stopped".to_string()))
+}
+
+#[cfg(test)]
+fn resume_returns(action: &str) -> bool {
+    stop_action(action) && action != "escalate"
 }
 
 fn stop_action(action: &str) -> bool {
@@ -740,27 +755,18 @@ async fn write_review(
     Ok(())
 }
 
-fn mark_blocked(saved: &mut Value) {
-    let attempts = saved
-        .get("workers")
-        .and_then(Value::as_array)
-        .and_then(|rows| rows.first())
-        .and_then(|row| row.get("attempts"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .saturating_add(1);
-    saved["workers"] = json!([{
-        "id": "turn",
-        "status": "blocked",
-        "block": "technical",
-        "attempts": attempts
-    }]);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engineering::state::LoopState;
+
+    #[test]
+    fn an_escalate_hold_does_not_swallow_the_next_message() {
+        assert!(!resume_returns("escalate"));
+        assert!(resume_returns("approve"));
+        assert!(resume_returns("ask"));
+        assert!(resume_returns("decide"));
+    }
 
     #[test]
     fn a_light_spec_with_a_bad_requirements_field_stays_readable() {
