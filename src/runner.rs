@@ -117,7 +117,10 @@ pub struct TurnInput<'a> {
     /// Saved engineering loop. `None` starts a new request.
     ///
     /// This value stays with the caller. Do not put it in the user transcript.
+    /// A desk turn (`engineering` is false) does not read it.
     pub loop_state: Option<Value>,
+    /// `true` runs the engineering graph. `false` runs the tool loop.
+    pub engineering: bool,
 }
 
 /// The finished turn.
@@ -750,6 +753,7 @@ mod tests {
                 temperature: None,
                 steering: Some(steering),
                 loop_state: None,
+                engineering: true,
             },
             |_| {},
         )
@@ -870,6 +874,7 @@ mod tests {
                 temperature: None,
                 steering: None,
                 loop_state: None,
+                engineering: true,
             },
             |_| {},
         )
@@ -927,7 +932,68 @@ mod tests {
             temperature: None,
             steering: None,
             loop_state,
+            engineering: true,
         }
+    }
+
+    #[tokio::test]
+    async fn desk_turn_returns_the_reply_not_an_intent_ask() {
+        let (base_url, _rx) = spawn_multi_sse_server(vec![text_sse("told the thread")]);
+        let completer = build_test_completer(base_url);
+        let drivers: Vec<Arc<dyn EngineDriver>> = vec![Arc::new(StaticDriver {
+            id: "answer",
+            chooser_line: "Answer without tools.",
+            budget: Budget::answer(),
+            task: Some(TaskType::Chat),
+            allowlist: &[],
+            prompt: "",
+            rounds: Some(1),
+            deny_tools: true,
+        })];
+        let workflows = WorkflowRegistry::with_chat(1);
+        let verifiers = VerifierRegistry::with_builtins();
+        let tools = superglue::tools::ToolRegistry::new();
+        let outcome = AgentRunner::run(
+            &completer,
+            TurnInput {
+                spec: &ANSWER_SPEC,
+                drivers: &drivers,
+                workflows: &workflows,
+                verifiers: &verifiers,
+                tools: &tools,
+                history: &[],
+                transcript: &[],
+                user_text: "tell that thread your name",
+                volatile: &[],
+                cancel: CancellationToken::new(),
+                single: true,
+                unattended: false,
+                server_rounds: 1,
+                swarm_steps: 1,
+                model: "gpt-6-luna",
+                thinking: "none",
+                temperature: None,
+                steering: None,
+                loop_state: Some(json!({
+                    "stage": "clarify",
+                    "proposed": "standard",
+                    "facts": {"side_effect": true},
+                    "intent": {
+                        "goal": true,
+                        "constraints": false,
+                        "done": true,
+                        "out_of_scope": false
+                    }
+                })),
+                engineering: false,
+            },
+            |_| {},
+        )
+        .await
+        .expect("turn succeeds");
+        assert_eq!(outcome.reply, "told the thread");
+        assert!(!outcome.reply.contains("Need:"));
+        assert_eq!(outcome.loop_state, json!({}));
     }
 
     #[tokio::test]

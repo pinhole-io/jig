@@ -78,6 +78,7 @@ async fn main() {
             temperature: None,
             steering: None,
             loop_state: None,
+            engineering: true,
         },
         |piece| {
             if let StreamPiece::Text(text) = piece {

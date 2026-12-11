@@ -1,11 +1,12 @@
-//! Drive one `AgentRunner` turn with the engineering graph.
+//! Drive one `AgentRunner` turn.
 //!
 //! Who can reach this: the process that already calls `AgentRunner::run`.
 //! The worst input is a large loop object or model JSON.
 //! A failure returns a reason code and does not echo the payload.
 //!
-//! The graph returns state. This host calls the model and the tools.
-//! It does not write files.
+//! `TurnInput::engineering` selects the graph. A desk turn calls the tool loop
+//! and does not read `loop_state`. The graph returns state. This host calls
+//! the model and the tools. It does not write files.
 
 use std::sync::Arc;
 
@@ -26,6 +27,19 @@ pub(crate) async fn drive(
     input: &TurnInput<'_>,
     on_piece: &mut (dyn FnMut(crate::stream::StreamPiece) + Send),
 ) -> Result<TurnOutcome, TurnError> {
+    if !input.engineering {
+        let done = execute_turn(completer, input, on_piece).await?;
+        return Ok(TurnOutcome {
+            reply: done.reply,
+            reasoning: done.reasoning,
+            usage: done.usage,
+            lane: done.lane,
+            workflow_id: done.workflow_id,
+            history: done.history,
+            transcript: done.transcript,
+            loop_state: json!({}),
+        });
+    }
     let client = superglue::Client::builder()
         .api_key("local-graph")
         .build()
