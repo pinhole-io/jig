@@ -191,27 +191,32 @@ impl<'a> PromptBuilder<'a> {
         self.context.user_text
     }
 
-    /// Render stable rule text and matched rule text, then the clock.
+    /// Render stable rule text, choice rule text, and matched rule text, then the clock.
     pub fn build_with_rules(
         self,
         stable_rules: Option<&str>,
+        choice_rules: Option<&str>,
         matched_rules: Option<&str>,
     ) -> Result<PromptBlocks, &'static str> {
-        self.finish(stable_rules, matched_rules)
+        self.finish(stable_rules, choice_rules, matched_rules)
     }
 
     /// Render slots and the clock. This does not read rule files.
     pub fn build(self) -> Result<PromptBlocks, &'static str> {
-        self.finish(None, None)
+        self.finish(None, None, None)
     }
 
     fn finish(
         mut self,
         stable_rules: Option<&str>,
+        choice_rules: Option<&str>,
         matched_rules: Option<&str>,
     ) -> Result<PromptBlocks, &'static str> {
         if let Some(stable) = stable_rules {
             self.slots.add_cached(stable)?;
+        }
+        if let Some(choice) = choice_rules {
+            self.slots.add_cached(choice)?;
         }
         self.slots.add_cached(self.context.system_note)?;
         if let Some(matched) = matched_rules {

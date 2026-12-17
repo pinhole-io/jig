@@ -25,7 +25,7 @@ fn main() {
         },
         slots,
     )
-    .build_with_rules(Some("Keep answers short."), None)
+    .build_with_rules(Some("Keep answers short."), None, None)
     .expect("prompt fits");
 
     println!("cached blocks: {}", blocks.cached.len());
