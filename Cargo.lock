@@ -2235,7 +2235,6 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "superglue"
 version = "1.6.0"
-source = "git+https://github.com/pinhole-io/superglue?branch=main#4aba07f6d803b7f3b7ab0602e41127283a0f522d"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

@@ -27,6 +27,13 @@ pub(crate) async fn drive(
     input: &TurnInput<'_>,
     on_piece: &mut (dyn FnMut(crate::stream::StreamPiece) + Send),
 ) -> Result<TurnOutcome, TurnError> {
+    let mut resolved = input.clone();
+    if let Some(user_index) = resolved.resume_user.take() {
+        resolved.history = truncate_history_at_user(resolved.history, user_index);
+        resolved.transcript = truncate_transcript_at_user(resolved.transcript, user_index);
+        resolved.loop_state = None;
+    }
+    let input = &resolved;
     if !input.engineering {
         let done = execute_turn(completer, input, on_piece).await?;
         return Ok(TurnOutcome {
@@ -769,6 +776,63 @@ async fn write_review(
     Ok(())
 }
 
+fn mark_mechanical(saved: &mut Value) {
+    let Some(rows) = saved.get_mut("workers").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in rows {
+        if row.get("conflict").and_then(Value::as_str) == Some("mechanical") {
+            row["resolved"] = json!(true);
+        }
+    }
+}
+
+fn empty_tools() -> superglue::tools::ToolRegistry {
+    superglue::tools::ToolRegistry::new()
+}
+
+fn truncate_history_at_user(history: &[TurnMessage], user_index: u32) -> &[TurnMessage] {
+    let mut seen = 0u32;
+    for (idx, message) in history.iter().enumerate() {
+        if message.role == TurnRole::User {
+            if seen == user_index {
+                return &history[..idx];
+            }
+            seen = seen.saturating_add(1);
+        }
+    }
+    history
+}
+
+fn truncate_transcript_at_user(
+    transcript: &[superglue::openai::ChatMessage],
+    user_index: u32,
+) -> &[superglue::openai::ChatMessage] {
+    let mut seen = 0u32;
+    for (idx, message) in transcript.iter().enumerate() {
+        if message.role == "user" {
+            if seen == user_index {
+                return &transcript[..idx];
+            }
+            seen = seen.saturating_add(1);
+        }
+    }
+    transcript
+}
+
+async fn read_only_tools(
+    source: &superglue::tools::ToolRegistry,
+) -> superglue::tools::ToolRegistry {
+    let names: Vec<String> = source
+        .list_specs()
+        .await
+        .into_iter()
+        .map(|spec| spec.name)
+        .filter(|name| READ_TOOLS.contains(&name.as_str()))
+        .collect();
+    intersect_tools(source, &names).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,32 +937,4 @@ mod tests {
             "saved loop: {saved}"
         );
     }
-}
-
-fn mark_mechanical(saved: &mut Value) {
-    let Some(rows) = saved.get_mut("workers").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for row in rows {
-        if row.get("conflict").and_then(Value::as_str) == Some("mechanical") {
-            row["resolved"] = json!(true);
-        }
-    }
-}
-
-fn empty_tools() -> superglue::tools::ToolRegistry {
-    superglue::tools::ToolRegistry::new()
-}
-
-async fn read_only_tools(
-    source: &superglue::tools::ToolRegistry,
-) -> superglue::tools::ToolRegistry {
-    let names: Vec<String> = source
-        .list_specs()
-        .await
-        .into_iter()
-        .map(|spec| spec.name)
-        .filter(|name| READ_TOOLS.contains(&name.as_str()))
-        .collect();
-    intersect_tools(source, &names).await
 }

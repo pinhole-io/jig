@@ -93,6 +93,7 @@ impl EngineDriver for StaticDriver {
 }
 
 /// Inputs for one agent turn.
+#[derive(Clone)]
 pub struct TurnInput<'a> {
     pub spec: &'static AgentSpec,
     pub drivers: &'a [Arc<dyn EngineDriver>],
@@ -121,6 +122,8 @@ pub struct TurnInput<'a> {
     pub loop_state: Option<Value>,
     /// `true` runs the engineering graph. `false` runs the tool loop.
     pub engineering: bool,
+    /// Optional 0-based user-message ordinal to retry from (`0` drops all prior history).
+    pub resume_user: Option<u32>,
 }
 
 /// The finished turn.
@@ -754,6 +757,7 @@ mod tests {
                 steering: Some(steering),
                 loop_state: None,
                 engineering: true,
+                resume_user: None,
             },
             |_| {},
         )
@@ -875,6 +879,7 @@ mod tests {
                 steering: None,
                 loop_state: None,
                 engineering: true,
+                resume_user: None,
             },
             |_| {},
         )
@@ -933,6 +938,7 @@ mod tests {
             steering: None,
             loop_state,
             engineering: true,
+            resume_user: None,
         }
     }
 
@@ -986,6 +992,7 @@ mod tests {
                     }
                 })),
                 engineering: false,
+                resume_user: None,
             },
             |_| {},
         )
@@ -1087,6 +1094,143 @@ mod tests {
                 .history
                 .iter()
                 .all(|message| !message.text.contains("PAYLOAD-SHOULD-NOT-ECHO"))
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_user_cuts_history_and_transcript_at_user_index() {
+        let (base_url, rx) = spawn_multi_sse_server(vec![
+            text_sse(PROPOSAL_JSON),
+            text_sse(SPEC_JSON),
+            text_sse(PLAN_JSON),
+            text_sse("retried reply"),
+        ]);
+        let completer = build_test_completer(base_url);
+        let tools = superglue::tools::ToolRegistry::new();
+        let drivers: Vec<Arc<dyn EngineDriver>> = vec![Arc::new(StaticDriver {
+            id: "answer",
+            chooser_line: "Answer without tools.",
+            budget: Budget::answer(),
+            task: Some(TaskType::Chat),
+            allowlist: &[],
+            prompt: "",
+            rounds: Some(1),
+            deny_tools: true,
+        })];
+        let workflows = WorkflowRegistry::with_chat(1);
+        let verifiers = VerifierRegistry::with_builtins();
+
+        let prior_transcript = vec![
+            superglue::openai::ChatMessage::text("user", "first ask"),
+            superglue::openai::ChatMessage {
+                role: "assistant".to_string(),
+                content: None,
+                tool_calls: Some(vec![superglue::openai::ToolCall {
+                    id: "call_1".to_string(),
+                    kind: "function".to_string(),
+                    function: superglue::openai::FunctionCall {
+                        name: "echo".to_string(),
+                        arguments: "{\"ok\":true}".to_string(),
+                    },
+                }]),
+                ..Default::default()
+            },
+            superglue::openai::ChatMessage {
+                role: "tool".to_string(),
+                content: Some(superglue::openai::MessageContent::Text(
+                    "{\"echo\":{\"ok\":true}}".to_string(),
+                )),
+                tool_call_id: Some("call_1".to_string()),
+                name: Some("echo".to_string()),
+                ..Default::default()
+            },
+            superglue::openai::ChatMessage::text("assistant", "first reply"),
+            superglue::openai::ChatMessage::text("user", "second ask"),
+            superglue::openai::ChatMessage::text("assistant", "second reply"),
+        ];
+        let prior_history = vec![
+            TurnMessage {
+                role: TurnRole::User,
+                text: "first ask".to_string(),
+                images: Vec::new(),
+            },
+            TurnMessage {
+                role: TurnRole::Assistant,
+                text: "first reply".to_string(),
+                images: Vec::new(),
+            },
+            TurnMessage {
+                role: TurnRole::User,
+                text: "second ask".to_string(),
+                images: Vec::new(),
+            },
+            TurnMessage {
+                role: TurnRole::Assistant,
+                text: "second reply".to_string(),
+                images: Vec::new(),
+            },
+        ];
+
+        let outcome = AgentRunner::run(
+            &completer,
+            TurnInput {
+                spec: &ANSWER_SPEC,
+                drivers: &drivers,
+                workflows: &workflows,
+                verifiers: &verifiers,
+                tools: &tools,
+                history: &prior_history,
+                transcript: &prior_transcript,
+                user_text: "retried second ask",
+                volatile: &[],
+                cancel: CancellationToken::new(),
+                single: true,
+                unattended: false,
+                server_rounds: 1,
+                swarm_steps: 1,
+                model: "gpt-6-luna",
+                thinking: "none",
+                temperature: None,
+                steering: None,
+                loop_state: None,
+                engineering: true,
+                resume_user: Some(1),
+            },
+            |_| {},
+        )
+        .await
+        .expect("turn succeeds");
+
+        assert_eq!(outcome.reply, "retried reply");
+        assert_eq!(outcome.transcript.len(), 6);
+        assert!(outcome.transcript[1].tool_calls.is_some());
+        assert_eq!(outcome.transcript[2].role, "tool");
+        assert_eq!(
+            outcome.transcript[4]
+                .content
+                .as_ref()
+                .and_then(|c| c.as_text()),
+            Some("retried second ask")
+        );
+        assert_eq!(
+            outcome.transcript[5]
+                .content
+                .as_ref()
+                .and_then(|c| c.as_text()),
+            Some("retried reply")
+        );
+
+        let mut last_req = None;
+        while let Ok(req) = rx.try_recv() {
+            last_req = Some(req);
+        }
+        let last_req = last_req.expect("model request");
+        let sent_messages = last_req["messages"].as_array().expect("messages array");
+        assert!(
+            sent_messages
+                .iter()
+                .all(|msg| msg["content"] != "second ask" && msg["content"] != "second reply"),
+            "dropped turn must not be sent to the model: {sent_messages:?}"
         );
     }
 }

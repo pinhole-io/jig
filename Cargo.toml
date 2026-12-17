@@ -24,4 +24,7 @@ tracing = "0.1"
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
+[patch."https://github.com/pinhole-io/superglue"]
+superglue = { path = "../superglue" }
+
 [lints]

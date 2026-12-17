@@ -79,6 +79,7 @@ async fn main() {
             steering: None,
             loop_state: None,
             engineering: true,
+            resume_user: None,
         },
         |piece| {
             if let StreamPiece::Text(text) = piece {
