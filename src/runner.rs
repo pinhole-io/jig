@@ -771,7 +771,7 @@ mod tests {
             steered = Some(rx.recv().expect("request"));
         }
         let steered = steered.expect("steered request");
-        let round_two_msgs = steered["messages"].as_array().expect("steered messages");
+        let round_two_msgs = steered["input"].as_array().expect("steered input");
         assert!(
             round_two_msgs.iter().any(|msg| {
                 msg["role"] == "user" && msg["content"] == "steered after tool round"
@@ -1225,7 +1225,7 @@ mod tests {
             last_req = Some(req);
         }
         let last_req = last_req.expect("model request");
-        let sent_messages = last_req["messages"].as_array().expect("messages array");
+        let sent_messages = last_req["input"].as_array().expect("input array");
         assert!(
             sent_messages
                 .iter()

@@ -35,6 +35,16 @@ pub enum ApiMode {
     Responses,
 }
 
+fn effective_mode(configured: ApiMode, model: &str) -> ApiMode {
+    if superglue::providers::parse_model_ref(model).provider
+        == superglue::providers::ProviderId::OpenAi
+    {
+        ApiMode::Responses
+    } else {
+        configured
+    }
+}
+
 struct ToolWatch {
     lane: Mutex<Option<Arc<PieceLane>>>,
     cancel: Mutex<Option<CancellationToken>>,
@@ -285,11 +295,6 @@ impl Completer for SuperGlueCompleter {
         request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
         Box::pin(async move {
-            if self.mode == ApiMode::Responses && request.steering.is_some() {
-                return Err(CompleterError::Failed(
-                    "round-boundary steering requires ChatCompletions mode".to_string(),
-                ));
-            }
             lock(&self.partial).clear();
             if request.watch_tools && !self.watch_installed.swap(true, Ordering::AcqRel) {
                 self.install_tool_watch().await;
@@ -327,11 +332,12 @@ impl Completer for SuperGlueCompleter {
             options.provider_credentials = Some(Arc::clone(&lock(&self.credentials)));
             let prompt = refresh_clock(prompt);
             apply_prompt_blocks(&mut options, &prompt);
+            let mode = effective_mode(self.mode, model);
             options.cancel = Some(cancel);
             options.max_tool_rounds = max_tool_rounds;
             options.answer_after_tool_cap = answer_after_tool_cap;
             options.reasoning_effort = Some(thinking.to_string());
-            match self.mode {
+            match mode {
                 ApiMode::ChatCompletions => {
                     // SuperGlue drops `reasoning_effort` for models outside its effort table;
                     // `extra_json` preserves it on the Chat Completions body.
@@ -349,7 +355,16 @@ impl Completer for SuperGlueCompleter {
             }
             let last_usage = Arc::new(Mutex::new(None));
             let use_tools = !tools.list_specs().await.is_empty();
-            watch_model(&mut options, Arc::clone(&last_usage), &lane, !use_tools).await;
+            if mode == ApiMode::Responses && !use_tools && options.max_tool_rounds == 0 {
+                options.max_tool_rounds = 1;
+            }
+            watch_model(
+                &mut options,
+                Arc::clone(&last_usage),
+                &lane,
+                mode == ApiMode::ChatCompletions && !use_tools,
+            )
+            .await;
             let text_lane = Arc::clone(&lane);
             let reason_lane = Arc::clone(&lane);
             let on_delta = move |chunk: String| {
@@ -358,7 +373,7 @@ impl Completer for SuperGlueCompleter {
             let on_reasoning = move |chunk: String| {
                 reason_lane.push(StreamPiece::Reasoning(chunk));
             };
-            let outcome = match self.mode {
+            let outcome = match mode {
                 ApiMode::ChatCompletions if use_tools => {
                     superglue::chat::stream_complete_with_tools_at_boundary(
                         &self.http,
@@ -389,7 +404,7 @@ impl Completer for SuperGlueCompleter {
                 .await
                 .map(|item| (item.content, item.usage, Vec::new()))
                 .map_err(|err| map_chat_error(&err)),
-                ApiMode::Responses => superglue::responses::stream_complete_with_tools(
+                ApiMode::Responses => superglue::responses::stream_complete_with_tools_at_boundary(
                     &self.http,
                     tools,
                     &self.hooks,
@@ -398,6 +413,7 @@ impl Completer for SuperGlueCompleter {
                     &options,
                     on_delta,
                     on_reasoning,
+                    steering,
                 )
                 .await
                 .map(|item| (item.content, item.usage, item.messages))
@@ -715,7 +731,9 @@ mod tests {
         assert!(completer.take_partial_transcript().is_empty());
     }
 
-    fn spawn_capture_server(sse_body: &'static str) -> (String, mpsc::Receiver<serde_json::Value>) {
+    fn spawn_capture_server(
+        sse_body: &'static str,
+    ) -> (String, mpsc::Receiver<(String, serde_json::Value)>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
         let addr = listener.local_addr().expect("read local addr");
         let (tx, rx) = mpsc::channel();
@@ -732,6 +750,12 @@ mod tests {
                 }
             };
             let headers = String::from_utf8_lossy(&raw[..header_end]);
+            let req_path = headers
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
             let content_len: usize = headers
                 .lines()
                 .find_map(|line| {
@@ -751,7 +775,7 @@ mod tests {
             let body: serde_json::Value =
                 serde_json::from_slice(&raw[header_end..header_end + content_len])
                     .expect("parse request JSON");
-            let _ = tx.send(body);
+            let _ = tx.send((req_path, body));
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 sse_body.len(),
@@ -764,12 +788,12 @@ mod tests {
         (format!("http://{addr}"), rx)
     }
 
-    async fn run_one_completion(
+    async fn run_one_completion_with_path(
         mode: ApiMode,
         model: &str,
         thinking: &str,
         sse_body: &'static str,
-    ) -> serde_json::Value {
+    ) -> (String, serde_json::Value) {
         let (base_url, rx) = spawn_capture_server(sse_body);
         let http = superglue::http::HttpClient::new(superglue::http::ClientConfig::default())
             .expect("build http client");
@@ -777,8 +801,13 @@ mod tests {
             .with_mode(mode)
             .with_base_url(base_url.clone());
         let mut creds = superglue::providers::ProviderCredentials::default();
-        creds.insert_key(superglue::providers::ProviderId::OpenAi, "test-key");
-        creds.insert_base_url(superglue::providers::ProviderId::OpenAi, base_url);
+        for provider in [
+            superglue::providers::ProviderId::OpenAi,
+            superglue::providers::ProviderId::OpenRouter,
+        ] {
+            creds.insert_key(provider, "test-key");
+            creds.insert_base_url(provider, base_url.clone());
+        }
         completer.set_credentials(creds);
 
         let tools = superglue::tools::ToolRegistry::new();
@@ -821,6 +850,17 @@ mod tests {
         };
         assert_eq!(reply.text, "ok");
         rx.recv().expect("receive captured request body")
+    }
+
+    async fn run_one_completion(
+        mode: ApiMode,
+        model: &str,
+        thinking: &str,
+        sse_body: &'static str,
+    ) -> serde_json::Value {
+        run_one_completion_with_path(mode, model, thinking, sse_body)
+            .await
+            .1
     }
 
     #[test]
@@ -893,13 +933,138 @@ mod tests {
     #[tokio::test]
     async fn chat_completions_mode_keeps_top_level_reasoning_effort() {
         let sse = "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"custom-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"custom-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-        let body = run_one_completion(ApiMode::ChatCompletions, "custom-model", "high", sse).await;
+        let (path, body) = run_one_completion_with_path(
+            ApiMode::ChatCompletions,
+            "openrouter:custom-model",
+            "high",
+            sse,
+        )
+        .await;
+        assert_eq!(path, "/v1/chat/completions");
         assert_eq!(body["reasoning_effort"], "high");
     }
 
     #[tokio::test]
-    async fn responses_mode_rejects_round_boundary_steering() {
-        let base_url = "http://127.0.0.1:9".to_string();
+    async fn openai_astra_uses_responses_and_normalizes_none_to_low() {
+        let sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n";
+        let (path, body) = run_one_completion_with_path(
+            ApiMode::ChatCompletions,
+            "openai:gpt-6.3-astra",
+            "none",
+            sse,
+        )
+        .await;
+        assert_eq!(path, "/v1/responses");
+        assert_eq!(body["reasoning"]["effort"], "low");
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn openai_luna_uses_responses_even_with_chat_completions_default() {
+        let sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n";
+        let (path, body) = run_one_completion_with_path(
+            ApiMode::ChatCompletions,
+            "openai:gpt-6-luna",
+            "high",
+            sse,
+        )
+        .await;
+        assert_eq!(path, "/v1/responses");
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+    }
+
+    struct DummyTool;
+
+    #[async_trait::async_trait]
+    impl superglue::tools::Tool for DummyTool {
+        fn spec(&self) -> superglue::tools::ToolSpec {
+            superglue::tools::ToolSpec {
+                name: "dummy".to_string(),
+                description: None,
+                parameters_schema: serde_json::json!({"type": "object"}),
+                static_tool: false,
+            }
+        }
+
+        async fn call(
+            &self,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, superglue::tools::ToolInvokeError> {
+            Ok(serde_json::json!({"ok": true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_astra_with_tools_posts_responses_with_reasoning_effort() {
+        let sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n";
+        let (base_url, rx) = spawn_capture_server(sse);
+        let http = superglue::http::HttpClient::new(superglue::http::ClientConfig::default())
+            .expect("build http client");
+        let completer = SuperGlueCompleter::from_client(http).with_base_url(base_url.clone());
+        let mut creds = superglue::providers::ProviderCredentials::default();
+        creds.insert_key(superglue::providers::ProviderId::OpenAi, "test-key");
+        creds.insert_base_url(superglue::providers::ProviderId::OpenAi, base_url);
+        completer.set_credentials(creds);
+
+        let tools = superglue::tools::ToolRegistry::new();
+        tools
+            .register(Arc::new(DummyTool))
+            .await
+            .expect("register dummy");
+        let messages = vec![TurnMessage {
+            role: TurnRole::User,
+            text: "hello".to_string(),
+            images: Vec::new(),
+        }];
+        let prompt = PromptBlocks::cached_only("system");
+        let lane = Arc::new(PieceLane::new());
+
+        let reply = match completer
+            .complete(CompletionRequest {
+                prompt: &prompt,
+                messages: &messages,
+                transcript: &[],
+                tools: &tools,
+                model: "openai:gpt-6.3-astra",
+                thinking: "low",
+                max_tool_rounds: 2,
+                cancel: CancellationToken::new(),
+                lane,
+                steering: None,
+                answer_after_tool_cap: false,
+                temperature: None,
+                watch_tools: false,
+            })
+            .await
+        {
+            Ok(reply) => reply,
+            Err(crate::turn::CompleterError::Cancelled) => panic!("completion cancelled"),
+            Err(crate::turn::CompleterError::Credentials(msg)) => {
+                panic!("completion credentials error: {msg}")
+            }
+            Err(crate::turn::CompleterError::Failed(msg)) => panic!("completion failed: {msg}"),
+            Err(crate::turn::CompleterError::Plugin(msg)) => {
+                panic!("completion plugin error: {msg}")
+            }
+        };
+
+        assert_eq!(reply.text, "ok");
+        let (path, body) = rx.recv().expect("captured request");
+        assert_eq!(path, "/v1/responses");
+        assert_eq!(body["reasoning"]["effort"], "low");
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+        assert!(
+            body["tools"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_mode_accepts_round_boundary_steering() {
+        let sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n";
+        let (base_url, rx) = spawn_capture_server(sse);
         let http = superglue::http::HttpClient::new(superglue::http::ClientConfig::default())
             .expect("build http client");
         let completer = SuperGlueCompleter::from_client(http)
@@ -921,15 +1086,15 @@ mod tests {
         let boundary: superglue::chat::RoundBoundary =
             Arc::new(|| Box::pin(async { Ok(Vec::new()) }));
 
-        let result = completer
+        let reply = match completer
             .complete(CompletionRequest {
                 prompt: &prompt,
                 messages: &messages,
                 transcript: &[],
                 tools: &tools,
-                model: "gpt-6-luna",
-                thinking: "high",
-                max_tool_rounds: 1,
+                model: "openai:gpt-6.3-astra",
+                thinking: "low",
+                max_tool_rounds: 0,
                 cancel: CancellationToken::new(),
                 lane,
                 steering: Some(boundary),
@@ -937,20 +1102,24 @@ mod tests {
                 temperature: None,
                 watch_tools: false,
             })
-            .await;
-
-        match result {
-            Err(crate::turn::CompleterError::Failed(msg)) => {
-                assert_eq!(msg, "round-boundary steering requires ChatCompletions mode");
-            }
-            Ok(_) => panic!("Responses mode must reject round-boundary steering"),
-            Err(crate::turn::CompleterError::Cancelled) => panic!("unexpected Cancelled"),
+            .await
+        {
+            Ok(reply) => reply,
+            Err(crate::turn::CompleterError::Cancelled) => panic!("completion cancelled"),
             Err(crate::turn::CompleterError::Credentials(msg)) => {
-                panic!("unexpected Credentials error: {msg}")
+                panic!("completion credentials error: {msg}")
+            }
+            Err(crate::turn::CompleterError::Failed(msg)) => {
+                panic!("Responses mode must accept steering and zero-round tool-free turns: {msg}")
             }
             Err(crate::turn::CompleterError::Plugin(msg)) => {
-                panic!("unexpected Plugin error: {msg}")
+                panic!("completion plugin error: {msg}")
             }
-        }
+        };
+
+        assert_eq!(reply.text, "ok");
+        let (path, body) = rx.recv().expect("captured request");
+        assert_eq!(path, "/v1/responses");
+        assert_eq!(body["reasoning"]["effort"], "low");
     }
 }
