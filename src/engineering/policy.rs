@@ -250,15 +250,16 @@ fn step_execute(state: &mut LoopState) -> Value {
     if let Some(value) = stop_for_technical(state) {
         return value;
     }
-    if state.workers.is_empty()
-        || state
+    // Completion is positive evidence: every worker must explicitly report done.
+    if !state.workers.is_empty()
+        && state
             .workers
             .iter()
-            .any(|worker| worker.status != WorkerStatus::Done)
+            .all(|worker| worker.status == WorkerStatus::Done)
     {
-        return hold(state, "execute", None, execute_detail(state));
+        return go(state, "verify");
     }
-    go(state, "verify")
+    hold(state, "execute", None, execute_detail(state))
 }
 
 fn step_verify(state: &mut LoopState) -> Value {

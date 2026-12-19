@@ -513,6 +513,18 @@ async fn reasonless_blocked_workers_do_not_complete_execution() -> Result<(), St
         if field(&outcome, "action")? != "execute" {
             return Err(format!("incomplete workers produced {outcome}"));
         }
+        if outcome["loop"]["stage"] != "execute" {
+            return Err(format!("incomplete workers left execution: {outcome}"));
+        }
+    }
+    let mut complete = standard_change();
+    complete["workers"] = json!([
+        {"id": "w1", "status": "done"},
+        {"id": "w2", "status": "done"}
+    ]);
+    let outcome = run(complete).await?;
+    if field(&outcome, "action")? != "accepted" {
+        return Err(format!("completed workers produced {outcome}"));
     }
     Ok(())
 }
