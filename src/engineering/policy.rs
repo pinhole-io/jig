@@ -254,7 +254,7 @@ fn step_execute(state: &mut LoopState) -> Value {
         || state
             .workers
             .iter()
-            .any(|worker| worker.status == WorkerStatus::Running)
+            .any(|worker| worker.status != WorkerStatus::Done)
     {
         return hold(state, "execute", None, execute_detail(state));
     }

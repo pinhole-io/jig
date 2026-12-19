@@ -494,6 +494,30 @@ async fn blocking_deviation_returns_to_the_spec() -> Result<(), String> {
 }
 
 #[tokio::test]
+async fn reasonless_blocked_workers_do_not_complete_execution() -> Result<(), String> {
+    for workers in [
+        json!([{"id": "w1", "status": "blocked"}]),
+        json!([{"id": "w1", "status": "blocked", "block": null}]),
+        json!([
+            {"id": "done", "status": "done"},
+            {"id": "blocked", "status": "blocked"}
+        ]),
+        json!([
+            {"id": "running", "status": "running"},
+            {"id": "blocked", "status": "blocked"}
+        ]),
+    ] {
+        let mut body = standard_change();
+        body["workers"] = workers;
+        let outcome = run(body).await?;
+        if field(&outcome, "action")? != "execute" {
+            return Err(format!("incomplete workers produced {outcome}"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn blocks_retry_or_escalate() -> Result<(), String> {
     let mut retry = standard_change();
     retry["workers"] = json!([{
