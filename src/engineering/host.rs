@@ -823,20 +823,55 @@ fn truncate_transcript_at_user(
 async fn read_only_tools(
     source: &superglue::tools::ToolRegistry,
 ) -> superglue::tools::ToolRegistry {
-    let names: Vec<String> = source
-        .list_specs()
-        .await
-        .into_iter()
-        .map(|spec| spec.name)
-        .filter(|name| READ_TOOLS.contains(&name.as_str()))
-        .collect();
-    intersect_tools(source, &names).await
+    intersect_tools(source, READ_TOOLS).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engineering::state::LoopState;
+
+    struct NamedTool(&'static str);
+
+    #[async_trait::async_trait]
+    impl superglue::tools::Tool for NamedTool {
+        fn spec(&self) -> superglue::tools::ToolSpec {
+            superglue::tools::ToolSpec {
+                name: self.0.to_string(),
+                description: None,
+                parameters_schema: json!({"type": "object"}),
+                static_tool: false,
+            }
+        }
+
+        async fn call(
+            &self,
+            _arguments: Value,
+        ) -> Result<Value, superglue::tools::ToolInvokeError> {
+            Ok(json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn exploration_only_receives_registered_read_tools() {
+        let source = superglue::tools::ToolRegistry::new();
+        source.register(Arc::new(NamedTool("write"))).await.unwrap();
+
+        assert!(read_only_tools(&source).await.list_specs().await.is_empty());
+
+        for name in ["read", "ls", "grep"] {
+            source.register(Arc::new(NamedTool(name))).await.unwrap();
+        }
+        let mut names: Vec<_> = read_only_tools(&source)
+            .await
+            .list_specs()
+            .await
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["grep", "ls", "read"]);
+    }
 
     #[test]
     fn an_escalate_hold_does_not_swallow_the_next_message() {

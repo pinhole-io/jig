@@ -427,6 +427,11 @@ async fn narrow_tools(
     if !allowlist.is_empty() {
         names.retain(|name| allowlist.contains(&name.as_str()));
     }
+    // `intersect_tools` treats an empty list as unrestricted, but here it is
+    // the result of applying the policy and must remain an empty registry.
+    if names.is_empty() {
+        return superglue::tools::ToolRegistry::new();
+    }
     intersect_tools(source, &names).await
 }
 
@@ -497,7 +502,7 @@ mod tests {
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
-    use super::{AgentRunner, EngineDriver, StaticDriver, TurnInput};
+    use super::{AgentRunner, EngineDriver, StaticDriver, TurnInput, narrow_tools};
     use crate::agent::{
         AgentSpec, CoordinationSource, DoneCheck, RoundBudget, ToolPolicy, ToolSet,
     };
@@ -558,6 +563,54 @@ mod tests {
         ) -> Result<serde_json::Value, superglue::tools::ToolInvokeError> {
             Ok(json!({"echo": arguments}))
         }
+    }
+
+    #[tokio::test]
+    async fn narrow_tools_preserves_empty_intersections() {
+        let source = superglue::tools::ToolRegistry::new();
+        source
+            .register(Arc::new(EchoTool))
+            .await
+            .expect("register echo");
+        let mut workflow = crate::control::WorkflowSpec::chat(4);
+        let mut spec = TOOL_SPEC;
+
+        spec.tools = ToolPolicy::fixed(ToolSet::Only(&[]));
+        assert!(
+            narrow_tools(&source, &spec, true, false, &workflow, &[], false)
+                .await
+                .list_specs()
+                .await
+                .is_empty()
+        );
+
+        spec.tools = ToolPolicy::fixed(ToolSet::All);
+        workflow.tools = vec!["missing".to_string()];
+        assert!(
+            narrow_tools(&source, &spec, true, false, &workflow, &[], false)
+                .await
+                .list_specs()
+                .await
+                .is_empty()
+        );
+
+        workflow.tools.clear();
+        assert!(
+            narrow_tools(&source, &spec, true, false, &workflow, &["missing"], false)
+                .await
+                .list_specs()
+                .await
+                .is_empty()
+        );
+
+        assert_eq!(
+            narrow_tools(&source, &spec, true, false, &workflow, &["echo"], false)
+                .await
+                .list_specs()
+                .await
+                .len(),
+            1
+        );
     }
 
     fn spawn_multi_sse_server(
