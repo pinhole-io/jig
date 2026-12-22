@@ -382,9 +382,13 @@ impl Completer for SuperGlueCompleter {
                         &self.guardrails,
                         caller,
                         &options,
-                        on_delta,
-                        on_reasoning,
-                        steering,
+                        superglue::chat::StreamToolHandlers {
+                            callbacks: superglue::chat::StreamCallbacks::new(
+                                on_delta,
+                                on_reasoning,
+                            ),
+                            round_boundary: steering,
+                        },
                     )
                     .await
                     .map(|item| (item.content, item.usage, item.messages))
@@ -411,9 +415,10 @@ impl Completer for SuperGlueCompleter {
                     &self.guardrails,
                     caller,
                     &options,
-                    on_delta,
-                    on_reasoning,
-                    steering,
+                    superglue::chat::StreamToolHandlers {
+                        callbacks: superglue::chat::StreamCallbacks::new(on_delta, on_reasoning),
+                        round_boundary: steering,
+                    },
                 )
                 .await
                 .map(|item| (item.content, item.usage, item.messages))
