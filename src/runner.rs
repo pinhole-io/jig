@@ -12,8 +12,8 @@ use crate::completer::SuperGlueCompleter;
 use serde_json::Value;
 
 use crate::control::{
-    Budget, RunState, TaskType, VerifierRegistry, WorkflowRegistry, WorkflowSpec, intersect_tools,
-    with_workflow_prompt,
+    Budget, ChooserPick, LaneSpec, RunState, TaskType, VerifierRegistry, WorkflowRegistry,
+    WorkflowSpec, intersect_tools, triage, with_workflow_prompt,
 };
 use crate::prompt::{PromptBlocks, PromptBuilder, PromptContext, PromptSlot, PromptSlots};
 use crate::stream::{PieceLane, StreamPiece};
@@ -192,36 +192,40 @@ pub(crate) async fn execute_turn(
     if drivers.is_empty() {
         return Err(TurnError::Failed("no driver".to_string()));
     }
-    let workflow = input.workflows.chat();
-    let sole = if drivers.len() == 1 {
-        Some(drivers[0].as_ref())
-    } else {
-        None
-    };
-    let lane_id = match sole {
-        Some(driver) => driver.id().to_string(),
-        None => "engineering".to_string(),
-    };
-    let allowlist: &[&str] = match sole {
-        Some(driver) => driver.allowlist(),
-        None => &[],
-    };
-    let extra_prompt = match sole {
-        Some(driver) => driver.prompt(),
-        None => "",
-    };
-    let deny_tools = match sole {
-        Some(driver) => driver.deny_tools(),
-        None => false,
-    };
-    let driver_rounds = match sole {
-        Some(driver) => driver.max_rounds(workflow.max_rounds),
-        None => workflow.max_rounds,
-    };
     let prompt = build_prompt(input.spec, input.user_text, input.volatile)?;
+    let decision = if drivers.len() == 1 {
+        sole_decision(input.workflows, drivers[0].as_ref())
+    } else {
+        let lanes: Vec<(&str, &str)> = drivers
+            .iter()
+            .map(|driver| (driver.id(), driver.chooser_line()))
+            .collect();
+        let pick = completer
+            .choose(crate::turn::ChooseRequest {
+                request: input.user_text,
+                workflows: input.workflows,
+                lanes: &lanes,
+                cancel: input.cancel.clone(),
+            })
+            .await
+            .map_err(error_from_completer)?;
+        let allowed: Vec<&str> = drivers.iter().map(|driver| driver.id()).collect();
+        let specs: Vec<LaneSpec> = drivers
+            .iter()
+            .map(|driver| lane_spec(driver.as_ref()))
+            .collect();
+        triage(input.workflows, Some(&pick), &allowed, &specs)
+    };
+    let driver = drivers
+        .iter()
+        .find(|driver| driver.id() == decision.state.lane)
+        .copied()
+        .unwrap_or(drivers[0]);
+    let workflow = &decision.workflow;
+    let lane_id = decision.state.lane.clone();
     let mut prompt = with_workflow_prompt(&prompt, workflow);
-    if !extra_prompt.is_empty() {
-        prompt.volatile.push(extra_prompt.to_string());
+    if !driver.prompt().is_empty() {
+        prompt.volatile.push(driver.prompt().to_string());
     }
     let tools = narrow_tools(
         input.tools,
@@ -229,11 +233,13 @@ pub(crate) async fn execute_turn(
         input.single,
         input.unattended,
         workflow,
-        allowlist,
-        deny_tools,
+        driver.allowlist(),
+        driver.deny_tools(),
     )
     .await;
-    let rounds = driver_rounds.min(input.spec.rounds(input.server_rounds, input.swarm_steps));
+    let rounds = driver
+        .max_rounds(workflow.max_rounds)
+        .min(input.spec.rounds(input.server_rounds, input.swarm_steps));
     let mut messages = input.history.to_vec();
     messages.push(TurnMessage {
         role: TurnRole::User,
@@ -378,6 +384,27 @@ fn selected_drivers<'a>(
         .iter()
         .filter_map(|id| drivers.iter().find(|driver| driver.id() == *id))
         .collect()
+}
+
+fn lane_spec(driver: &dyn EngineDriver) -> LaneSpec {
+    LaneSpec {
+        id: driver.id(),
+        budget: driver.budget(),
+        task: driver.task_override(),
+    }
+}
+
+fn sole_decision(
+    registry: &WorkflowRegistry,
+    driver: &dyn EngineDriver,
+) -> crate::control::TriageDecision {
+    let pick = ChooserPick {
+        workflow_id: None,
+        lane: Some(driver.id().to_string()),
+    };
+    let allowed = [driver.id()];
+    let specs = [lane_spec(driver)];
+    triage(registry, Some(&pick), &allowed, &specs)
 }
 
 fn build_prompt(
