@@ -16,7 +16,7 @@ jiff = "0.2"
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-superglue = { git = "https://github.com/pinhole-io/superglue", branch = "main", default-features = false }
+superglue = { git = "https://github.com/pinhole-io/superglue", rev = "d8da19a0464b740ca95ad588197a6ae6a4ffae20", default-features = false }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 tracing = "0.1"
@@ -27,4 +27,20 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 [patch."https://github.com/pinhole-io/superglue"]
 superglue = { path = "../superglue" }
 
-[lints]
+[lints.clippy]
+expect_used = "warn"
+unwrap_used = "warn"
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+strip = "symbols"
+overflow-checks = true

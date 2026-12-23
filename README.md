@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
-[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](Cargo.toml)
+[![Rust 1.100.1](https://img.shields.io/badge/rust-1.100.1-orange.svg)](Cargo.toml)
 
 **A protocol-free agent runtime.** One turn builds a prompt, picks a driver, streams the model, and checks the reply.
 
@@ -25,7 +25,7 @@ The caller supplies the tool registry, the completer, and the drivers. Model cal
 
 ## Requirements
 
-- Rust 1.88 or newer. `rust-version` in `Cargo.toml` sets this floor.
+- Rust 1.100.1. `rust-toolchain.toml` pins the channel.
 - Network access on the first build so Cargo can fetch [superglue](https://github.com/pinhole-io/superglue) from git.
 - `OPENAI_API_KEY` when you run `03_one_turn`. The other examples stay on this machine.
 
